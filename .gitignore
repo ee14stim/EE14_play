@@ -1,0 +1,16 @@
+# Ignore compiled executables and binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.class
+*.o
+*.obj
+*.lib
+*.a
+*.out
+# Ignore all binaries placed in an 'executable' directory (e.g., executable/linux/amd64)
+executable/**
+# Ensure script files are kept in version control
+!*.sh
+!*.bat
