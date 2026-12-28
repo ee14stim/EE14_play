@@ -68,6 +68,27 @@ ee14play [folder-or-audio-file] [flags]
 
 Run `ee14play -h` for the full flag list.
 
+## Interface theme
+
+The player starts in the **retro** interface (olive bench case, green scope
+screen, LED time readout, white keys that light up in colour while their switch
+is on). The original **dark** interface is still built in.
+
+* Press **V** while the player is running to switch back and forth between
+  retro and dark. Playback, volume, filter and the current track are kept, and a
+  toast in the header shows which interface is now active.
+* Start in the old dark interface instead:
+
+  ```bash
+  ee14play -theme dark
+  ```
+
+* Start in retro explicitly (the default, so only useful to override a
+  shortcut): `ee14play -theme retro`.
+
+A Windows shortcut can carry the flag in its *Target* field, e.g.
+`"...\ee14play.exe" -theme dark`, so you can keep one icon per interface.
+
 ## Cross-compilation notes
 
 Go compiles to all target platforms from a single machine — no cross-compiler

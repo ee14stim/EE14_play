@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"image"
+	"image/png"
 	"io/fs"
 	"math"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
+	"golang.org/x/image/font/gofont/gomono"
+	"golang.org/x/image/font/gofont/gomonobold"
 	"golang.org/x/image/font/gofont/goregular"
 )
 
@@ -116,11 +119,28 @@ type Game struct {
 	prevCancel context.CancelFunc
 	nextCancel context.CancelFunc
 
-	// Cached waveform image, redrawn when the track or panel size changes.
+	// Cached waveform image, redrawn when the track, the panel size or the
+	// interface changes. waveTheme records the interface it was drawn for.
 	waveImg   *ebiten.Image
 	waveTrack *Track
 	waveW     int
 	waveH     int
+	waveTheme themeMode
+
+	// Interface: which look is drawn (see theme.go). V switches it.
+	theme themeMode
+
+	// btnFlash lights the key that was last clicked for a moment, so a
+	// momentary key (PREV, NEXT) answers the click even though it carries no
+	// state that could keep it lit. Only the retro interface shows it.
+	btnFlash      buttonKind
+	btnFlashUntil time.Time
+
+	// Development aid (-shot): shotPath is the PNG to write, shotFrames counts
+	// the frames drawn so far and shotTaken stops the game once it is written.
+	shotPath   string
+	shotFrames int
+	shotTaken  bool
 
 	topmost   bool
 	scrubbing bool
@@ -144,6 +164,10 @@ type Game struct {
 	faceSmall  *text.GoTextFace
 	faceNormal *text.GoTextFace
 	faceTag    *text.GoTextFace
+	// Retro interface: the mono faces for the scope captions, the LED readout
+	// and the beveled button labels.
+	faceMono     *text.GoTextFace
+	faceMonoBold *text.GoTextFace
 }
 
 // buttonKind identifies a toolbar button.
@@ -167,6 +191,8 @@ type uiButton struct {
 func main() {
 	dir := flag.String("dir", ".", "folder with .wav / .mp3 files to play (only files directly inside it)")
 	top := flag.Bool("top", false, "start with the window always on top")
+	themeFlag := flag.String("theme", themeNames[defaultTheme], "interface to start with: dark or retro (V switches it while running)")
+	shot := flag.String("shot", "", "write one rendered frame to this PNG file and exit (development aid, needs a display)")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
 		fmt.Fprintf(out, "Usage: %s [flags] [folder-or-audio-file]\n\n", filepath.Base(os.Args[0]))
@@ -176,6 +202,7 @@ func main() {
 		fmt.Fprintln(out, "")
 		fmt.Fprintln(out, "Keys: Space play/pause · Left/Right seek 5s · P/N previous/next track ·")
 		fmt.Fprintln(out, "Home restart · +/- volume · mouse wheel volume · T always on top · B window bar ·")
+		fmt.Fprintln(out, "V switch interface between dark and retro ·")
 		fmt.Fprintln(out, "F band filter menu (lower 500 Hz .. upper 20 kHz) · Shift+F filter on/off ·")
 		fmt.Fprintln(out, "G save position and file name to \"good feelings.txt\" ·")
 		fmt.Fprintln(out, "1-5 rate track (moves to 5_1-stars / 4_2-stars / 3_3-stars / 2_4-stars / 1_5-stars) ·")
@@ -184,6 +211,14 @@ func main() {
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	// The interface is chosen here so a bad -theme stops the player with a
+	// message instead of drawing something unexpected.
+	mode, err := parseTheme(*themeFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ee14play:", err)
+		os.Exit(1)
+	}
 
 	// A folder or file dragged onto ee14play.exe arrives as the first positional
 	// argument; when present it takes precedence over -dir.
@@ -199,7 +234,7 @@ func main() {
 	ebiten.SetWindowSize(winW, winH)
 	ebiten.SetWindowSizeLimits(520, 130, -1, -1)
 	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
-	ebiten.SetWindowTitle("GoPlay")
+	ebiten.SetWindowTitle("EE14Play")
 
 	// The icon is embedded, so a decode error means the build is broken; keep
 	// playing with the default icon instead of refusing to start.
@@ -208,13 +243,15 @@ func main() {
 	}
 
 	// newGame selects the first track, which also sets the window title to
-	// "GoPlay - <file>", so it must come after the plain title above.
+	// "EE14Play - <file>", so it must come after the plain title above.
 	g, err := newGame(absDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ee14play:", err)
 		os.Exit(1)
 	}
 	g.startTop = *top
+	g.theme = mode
+	g.shotPath = *shot
 	if wantFile != "" {
 		// The dropped item was a file: select it in its folder.
 		if err := g.openPath(wantFile); err != nil {
@@ -266,6 +303,17 @@ func newGame(dir string) (*Game, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load font: %w", err)
 	}
+	// The retro interface draws its captions, its LED readout and its button
+	// labels in Go Mono; the sources come from the same golang.org/x/image
+	// module as the proportional face, so no new dependency is added.
+	monoSrc, err := text.NewGoTextFaceSource(bytes.NewReader(gomono.TTF))
+	if err != nil {
+		return nil, fmt.Errorf("load mono font: %w", err)
+	}
+	monoBoldSrc, err := text.NewGoTextFaceSource(bytes.NewReader(gomonobold.TTF))
+	if err != nil {
+		return nil, fmt.Errorf("load mono bold font: %w", err)
+	}
 	audio, err := newAudioPlayer()
 	if err != nil {
 		return nil, fmt.Errorf("open audio device: %w", err)
@@ -284,6 +332,11 @@ func newGame(dir string) (*Game, error) {
 		faceSmall:  &text.GoTextFace{Source: src, Size: 11},
 		faceNormal: &text.GoTextFace{Source: src, Size: 13},
 		faceTag:    &text.GoTextFace{Source: src, Size: 10},
+		// Mono 9 fits "FILTER OFF" into the 58px FILTER button; mono 11 suits
+		// the scope captions and the LED time readout.
+		faceMono:     &text.GoTextFace{Source: monoSrc, Size: 11},
+		faceMonoBold: &text.GoTextFace{Source: monoBoldSrc, Size: 9},
+		theme:        defaultTheme,
 	}
 	if len(files) > 0 {
 		g.selectIndex(0, false)
@@ -330,7 +383,7 @@ func (g *Game) openPath(target string) error {
 		g.track = nil
 		g.loadErr = nil
 		g.audio.load(nil)
-		ebiten.SetWindowTitle("GoPlay")
+		ebiten.SetWindowTitle("EE14Play")
 	}
 	if len(g.files) == 0 {
 		return nil
@@ -553,7 +606,7 @@ func (g *Game) selectIndex(i int, autoplay bool) {
 	g.progress = progres
 
 	path := g.files[i]
-	ebiten.SetWindowTitle("GoPlay - " + filepath.Base(path))
+	ebiten.SetWindowTitle("EE14Play - " + filepath.Base(path))
 	go func() {
 		t, err := decodeFileCtx(ctx, path, progres.report)
 		g.results <- loadResult{gen: gen, track: t, err: err}
@@ -744,6 +797,36 @@ func (g *Game) waveRect(w, h int) image.Rectangle {
 	return r
 }
 
+// waveScreenRect returns the part of the wave panel the trace is drawn in: the
+// panel itself in the dark theme, inset by the CRT bezel in the retro theme.
+// The playhead, the overlay messages and the mouse all use this rectangle so
+// the trace and the cursor stay in step. Degenerate sizes give the empty rect.
+func (g *Game) waveScreenRect(w, h int) image.Rectangle {
+	r := g.waveRect(w, h)
+	f := g.th().crtFrame
+	if r.Empty() || f <= 0 {
+		return r
+	}
+	sr := r.Inset(f)
+	if sr.Dx() < 1 || sr.Dy() < 1 {
+		return image.Rectangle{}
+	}
+	return sr
+}
+
+// toggleTheme switches the interface between dark and retro. The waveform image
+// is redrawn by the next Draw because the theme is part of its cache key;
+// nothing else changes, so playback, volume and the filter carry over.
+func (g *Game) toggleTheme() {
+	if g.theme == themeRetro {
+		g.theme = themeDark
+	} else {
+		g.theme = themeRetro
+	}
+	g.toast = "Interface: " + g.theme.label()
+	g.toastUntil = time.Now().Add(1500 * time.Millisecond)
+}
+
 // contains reports whether (x, y) lies inside r.
 func contains(r image.Rectangle, x, y int) bool {
 	return image.Pt(x, y).In(r)
@@ -751,7 +834,7 @@ func contains(r image.Rectangle, x, y int) bool {
 
 // timeAtX maps a horizontal cursor position to a track position.
 func (g *Game) timeAtX(x, w, h int) time.Duration {
-	r := g.waveRect(w, h)
+	r := g.waveScreenRect(w, h)
 	if r.Empty() || g.track == nil || g.track.Duration <= 0 {
 		return 0
 	}
@@ -766,6 +849,10 @@ func (g *Game) timeAtX(x, w, h int) time.Duration {
 }
 
 func (g *Game) pressButton(kind buttonKind) {
+	// Light the clicked key for a moment; whether it stays lit is then decided
+	// by the state of the player (see retroButtonLit).
+	g.btnFlash = kind
+	g.btnFlashUntil = time.Now().Add(btnFlashDur)
 	if kind != btnFilter {
 		g.closeFilterMenu()
 	}
@@ -791,6 +878,33 @@ func (g *Game) pressButton(kind buttonKind) {
 	case btnBar:
 		g.toggleBar()
 	}
+}
+
+// btnFlashDur is how long a clicked key stays lit on its own, so a momentary
+// key such as PREV or NEXT is seen to answer the click.
+const btnFlashDur = 200 * time.Millisecond
+
+// retroButtonLit reports whether a toolbar key is drawn lit, in the colour of
+// its function, in the retro interface. The switches follow the state of the
+// player: PLAY is green while playing, ON TOP yellow while the window is
+// pinned, FILTER red while the band filter is active or its menu is open, BAR
+// blue while the window bar is hidden. The momentary keys (PREV, NEXT) are
+// never on, they only flash right after a click.
+func (g *Game) retroButtonLit(kind buttonKind) bool {
+	if g.btnFlash == kind && time.Now().Before(g.btnFlashUntil) {
+		return true
+	}
+	switch kind {
+	case btnPlayPause:
+		return g.audio != nil && g.audio.playing
+	case btnTopmost:
+		return g.topmost
+	case btnFilter:
+		return g.filterMenuOpen || (g.audio != nil && g.audio.filterEnabled)
+	case btnBar:
+		return g.barHidden
+	}
+	return false
 }
 
 // toggleBar hides or shows the native window bar, the strip with the title,
@@ -851,7 +965,7 @@ func (g *Game) switchToTrack(newIndex int, preloadedTrack *Track, isPrev bool) {
 		}
 		g.track = preloadedTrack
 		g.audio.load(preloadedTrack)
-		ebiten.SetWindowTitle("GoPlay - " + preloadedTrack.Name)
+		ebiten.SetWindowTitle("EE14Play - " + preloadedTrack.Name)
 		// Clear the pre-loaded track that was just used
 		if isPrev {
 			g.prevTrack = nil
@@ -912,6 +1026,9 @@ func (g *Game) Update() error {
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyT) {
 		g.toggleTopmost()
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyV) {
+		g.toggleTheme()
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyB) {
 		g.toggleBar()
@@ -995,7 +1112,7 @@ func (g *Game) Update() error {
 		default:
 			g.closeFilterMenu()
 			switch {
-			case contains(g.waveRect(w, h), mx, my):
+			case contains(g.waveScreenRect(w, h), mx, my):
 				g.scrubbing = true
 			case my < topBarH:
 				// Header strip (the file name area): drag the window.
@@ -1038,7 +1155,52 @@ func (g *Game) Update() error {
 			g.selectIndex(g.index+1, false)
 		}
 	}
+
+	// The -shot development aid: Draw counts the frames and captures one, then
+	// the game stops here on the following frame.
+	if g.shotPath != "" {
+		if g.shotTaken {
+			return ebiten.Termination
+		}
+		g.shotFrames++
+	}
 	return nil
+}
+
+// shotWarmupFrames is how many frames -shot draws before capturing, so the
+// window has its final size, the fonts have settled and the cached waveform
+// image exists.
+const shotWarmupFrames = 30
+
+// maybeShot implements the -shot development aid: once enough frames have been
+// drawn it writes the window content to shotPath as a PNG, and Update then stops
+// the game. On a normal run shotPath is empty and this does nothing.
+func (g *Game) maybeShot(screen *ebiten.Image) {
+	if g.shotPath == "" || g.shotTaken || g.shotFrames < shotWarmupFrames {
+		return
+	}
+	g.shotTaken = true
+	if err := captureFrame(screen, g.shotPath); err != nil {
+		fmt.Fprintln(os.Stderr, "ee14play: shot:", err)
+	}
+}
+
+// captureFrame reads back the rendered window and writes it to path as a PNG.
+func captureFrame(screen *ebiten.Image, path string) error {
+	b := screen.Bounds()
+	pix := make([]byte, 4*b.Dx()*b.Dy())
+	screen.ReadPixels(pix)
+	img := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	copy(img.Pix, pix) // ReadPixels returns premultiplied RGBA, which is what image.RGBA holds
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // timeText formats the playhead position and the track length.

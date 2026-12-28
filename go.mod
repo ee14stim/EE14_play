@@ -1,4 +1,4 @@
-module goplay
+module ee14play
 
 go 1.26.5
 
